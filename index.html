@@ -1,0 +1,766 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D Dice Roller</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #1a1a2e;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    overflow: hidden;
+    color: #e0e0e0;
+  }
+  #canvas-container {
+    position: fixed;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    z-index: 0;
+  }
+  #ui {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 16px;
+    background: linear-gradient(to bottom, rgba(10,10,30,0.92), rgba(10,10,30,0));
+    pointer-events: none;
+  }
+  #ui > * { pointer-events: auto; }
+  #dice-input {
+    width: 220px;
+    padding: 10px 16px;
+    font-size: 18px;
+    font-family: 'Courier New', monospace;
+    border: 2px solid #444;
+    border-radius: 8px;
+    background: #16213e;
+    color: #e0e0e0;
+    outline: none;
+    transition: border-color 0.2s;
+  }
+  #dice-input:focus { border-color: #e94560; }
+  #roll-btn {
+    padding: 10px 28px;
+    font-size: 18px;
+    font-weight: 700;
+    border: none;
+    border-radius: 8px;
+    background: #e94560;
+    color: white;
+    cursor: pointer;
+    transition: background 0.2s, transform 0.1s;
+    letter-spacing: 1px;
+  }
+  #roll-btn:hover { background: #c73650; }
+  #roll-btn:active { transform: scale(0.96); }
+  #results {
+    position: fixed;
+    bottom: 0; left: 0; right: 0;
+    z-index: 10;
+    text-align: center;
+    padding: 20px;
+    background: linear-gradient(to top, rgba(10,10,30,0.92), rgba(10,10,30,0));
+    pointer-events: none;
+    min-height: 80px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-end;
+  }
+  #result-dice {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    justify-content: center;
+    margin-bottom: 8px;
+  }
+  .die-result {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    height: 44px;
+    padding: 0 10px;
+    border-radius: 8px;
+    font-size: 20px;
+    font-weight: 700;
+    font-family: 'Courier New', monospace;
+    animation: popIn 0.3s ease-out;
+  }
+  @keyframes popIn {
+    0% { transform: scale(0); opacity: 0; }
+    70% { transform: scale(1.15); }
+    100% { transform: scale(1); opacity: 1; }
+  }
+  #result-total {
+    font-size: 28px;
+    font-weight: 700;
+    color: #e94560;
+    text-shadow: 0 0 20px rgba(233,69,96,0.4);
+  }
+  #rolling-text {
+    font-size: 22px;
+    color: #aaa;
+    animation: pulse 0.8s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 0.5; }
+    50% { opacity: 1; }
+  }
+  #error-text {
+    font-size: 16px;
+    color: #e94560;
+    padding: 8px 16px;
+    background: rgba(233,69,96,0.15);
+    border-radius: 6px;
+  }
+  .help-text {
+    position: fixed;
+    bottom: 100px;
+    left: 0; right: 0;
+    text-align: center;
+    color: #555;
+    font-size: 13px;
+    z-index: 5;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="canvas-container"></div>
+<div id="ui">
+  <input type="text" id="dice-input" value="3d6" placeholder="e.g. 2d20+3d6" spellcheck="false" />
+  <button id="roll-btn">ROLL</button>
+</div>
+<div id="results">
+  <div id="result-dice"></div>
+  <div id="result-total"></div>
+</div>
+<div class="help-text">Supported: d4, d6, d8, d10, d12, d20 &mdash; e.g. "2d20+4d6+1d8"</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+    "cannon-es": "https://unpkg.com/cannon-es@0.20.0/dist/cannon-es.js"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import * as CANNON from 'cannon-es';
+
+// ─── CONFIG ────────────────────────────────────────────────────
+const SUPPORTED = [4, 6, 8, 10, 12, 20];
+const MAX_DICE = 30;
+const SETTLE_THRESHOLD = 0.08;
+const SETTLE_FRAMES = 60;
+const TABLE_SIZE = 16;
+const WALL_HEIGHT = 6;
+
+const DICE_COLORS = {
+  4:  { body: '#d63031', text: '#ffffff' },
+  6:  { body: '#dfe6e9', text: '#2d3436' },
+  8:  { body: '#0984e3', text: '#ffffff' },
+  10: { body: '#00b894', text: '#ffffff' },
+  12: { body: '#6c5ce7', text: '#ffffff' },
+  20: { body: '#fdcb6e', text: '#2d3436' },
+};
+
+// ─── STATE ─────────────────────────────────────────────────────
+let dice = [];          // { mesh, body, sides, faceData, settled }
+let rolling = false;
+let settledCount = 0;
+
+// ─── DOM ───────────────────────────────────────────────────────
+const container = document.getElementById('canvas-container');
+const input = document.getElementById('dice-input');
+const rollBtn = document.getElementById('roll-btn');
+const resultDice = document.getElementById('result-dice');
+const resultTotal = document.getElementById('result-total');
+
+// ─── THREE.JS SCENE ────────────────────────────────────────────
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.1;
+container.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#1a1a2e');
+scene.fog = new THREE.Fog('#1a1a2e', 30, 50);
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+camera.position.set(0, 18, 14);
+camera.lookAt(0, 0, 0);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.maxPolarAngle = Math.PI / 2.15;
+controls.minDistance = 8;
+controls.maxDistance = 35;
+controls.target.set(0, 0, 0);
+
+// Lights
+const ambientLight = new THREE.AmbientLight('#b8c6db', 0.6);
+scene.add(ambientLight);
+
+const dirLight = new THREE.DirectionalLight('#fff5e6', 1.2);
+dirLight.position.set(8, 16, 6);
+dirLight.castShadow = true;
+dirLight.shadow.mapSize.set(2048, 2048);
+dirLight.shadow.camera.left = -12;
+dirLight.shadow.camera.right = 12;
+dirLight.shadow.camera.top = 12;
+dirLight.shadow.camera.bottom = -12;
+dirLight.shadow.camera.near = 1;
+dirLight.shadow.camera.far = 40;
+dirLight.shadow.bias = -0.002;
+scene.add(dirLight);
+
+const fillLight = new THREE.DirectionalLight('#c4e0ff', 0.3);
+fillLight.position.set(-6, 10, -4);
+scene.add(fillLight);
+
+// Table surface
+const tableGeo = new THREE.BoxGeometry(TABLE_SIZE * 2, 0.5, TABLE_SIZE * 2);
+const tableMat = new THREE.MeshStandardMaterial({
+  color: '#1b4332',
+  roughness: 0.85,
+  metalness: 0.05,
+});
+const tableMesh = new THREE.Mesh(tableGeo, tableMat);
+tableMesh.position.y = -0.25;
+tableMesh.receiveShadow = true;
+scene.add(tableMesh);
+
+// Table edge trim
+const edgeMat = new THREE.MeshStandardMaterial({ color: '#5c3a21', roughness: 0.6, metalness: 0.1 });
+const edgeH = 0.6;
+const edgeW = 0.4;
+const positions = [
+  { geo: [TABLE_SIZE * 2 + edgeW * 2, edgeH, edgeW], pos: [0, edgeH / 2 - 0.05, TABLE_SIZE + edgeW / 2] },
+  { geo: [TABLE_SIZE * 2 + edgeW * 2, edgeH, edgeW], pos: [0, edgeH / 2 - 0.05, -TABLE_SIZE - edgeW / 2] },
+  { geo: [edgeW, edgeH, TABLE_SIZE * 2], pos: [TABLE_SIZE + edgeW / 2, edgeH / 2 - 0.05, 0] },
+  { geo: [edgeW, edgeH, TABLE_SIZE * 2], pos: [-TABLE_SIZE - edgeW / 2, edgeH / 2 - 0.05, 0] },
+];
+for (const e of positions) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(...e.geo), edgeMat);
+  m.position.set(...e.pos);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  scene.add(m);
+}
+
+// ─── CANNON.JS PHYSICS ────────────────────────────────────────
+const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -35, 0) });
+world.broadphase = new CANNON.SAPBroadphase(world);
+world.allowSleep = true;
+world.solver.iterations = 12;
+
+const groundMat = new CANNON.Material('ground');
+const diceMat = new CANNON.Material('dice');
+
+world.addContactMaterial(new CANNON.ContactMaterial(groundMat, diceMat, {
+  friction: 0.4,
+  restitution: 0.35,
+}));
+world.addContactMaterial(new CANNON.ContactMaterial(diceMat, diceMat, {
+  friction: 0.3,
+  restitution: 0.3,
+}));
+
+// Ground
+const groundBody = new CANNON.Body({ mass: 0, material: groundMat });
+groundBody.addShape(new CANNON.Plane());
+groundBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
+world.addBody(groundBody);
+
+// Walls
+function addWall(pos, quat) {
+  const b = new CANNON.Body({ mass: 0, material: groundMat });
+  b.addShape(new CANNON.Plane());
+  b.position.copy(pos);
+  b.quaternion.copy(quat);
+  world.addBody(b);
+}
+const q = new CANNON.Quaternion();
+q.setFromEuler(0, 0, 0);        addWall(new CANNON.Vec3(0, 0, -TABLE_SIZE), q);
+q.setFromEuler(0, Math.PI, 0);  addWall(new CANNON.Vec3(0, 0, TABLE_SIZE), q);
+q.setFromEuler(0, Math.PI/2, 0);  addWall(new CANNON.Vec3(-TABLE_SIZE, 0, 0), q);
+q.setFromEuler(0, -Math.PI/2, 0); addWall(new CANNON.Vec3(TABLE_SIZE, 0, 0), q);
+
+// ─── GEOMETRY HELPERS ──────────────────────────────────────────
+function geoToCannonShape(geometry) {
+  const pos = geometry.getAttribute('position');
+  const eps = 0.001;
+  const verts = [];
+  const map = [];
+
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    let found = -1;
+    for (let j = 0; j < verts.length; j++) {
+      if (Math.abs(verts[j].x - x) < eps && Math.abs(verts[j].y - y) < eps && Math.abs(verts[j].z - z) < eps) {
+        found = j; break;
+      }
+    }
+    if (found >= 0) { map.push(found); }
+    else { map.push(verts.length); verts.push(new CANNON.Vec3(x, y, z)); }
+  }
+
+  const idx = geometry.getIndex();
+  const faces = [];
+  const triCount = idx ? idx.count / 3 : pos.count / 3;
+  for (let i = 0; i < triCount; i++) {
+    const a = idx ? map[idx.getX(i * 3)] : map[i * 3];
+    const b = idx ? map[idx.getX(i * 3 + 1)] : map[i * 3 + 1];
+    const c = idx ? map[idx.getX(i * 3 + 2)] : map[i * 3 + 2];
+    if (a !== b && b !== c && a !== c) faces.push([a, b, c]);
+  }
+
+  return new CANNON.ConvexPolyhedron({ vertices: verts, faces });
+}
+
+// Compute logical face groups (grouped by normal direction)
+function computeFaceGroups(geometry) {
+  const pos = geometry.getAttribute('position');
+  const idx = geometry.getIndex();
+  const triCount = idx ? idx.count / 3 : pos.count / 3;
+  const triangles = [];
+
+  for (let i = 0; i < triCount; i++) {
+    const ai = idx ? idx.getX(i * 3) : i * 3;
+    const bi = idx ? idx.getX(i * 3 + 1) : i * 3 + 1;
+    const ci = idx ? idx.getX(i * 3 + 2) : i * 3 + 2;
+
+    const a = new THREE.Vector3(pos.getX(ai), pos.getY(ai), pos.getZ(ai));
+    const b = new THREE.Vector3(pos.getX(bi), pos.getY(bi), pos.getZ(bi));
+    const c = new THREE.Vector3(pos.getX(ci), pos.getY(ci), pos.getZ(ci));
+    const center = new THREE.Vector3().add(a).add(b).add(c).divideScalar(3);
+    const normal = new THREE.Vector3().crossVectors(
+      new THREE.Vector3().subVectors(b, a),
+      new THREE.Vector3().subVectors(c, a)
+    ).normalize();
+    triangles.push({ center, normal });
+  }
+
+  const groups = [];
+  for (const tri of triangles) {
+    let added = false;
+    for (const g of groups) {
+      if (tri.normal.dot(g.normal) > 0.95) {
+        g.tris.push(tri);
+        added = true;
+        break;
+      }
+    }
+    if (!added) {
+      groups.push({ normal: tri.normal.clone(), tris: [tri] });
+    }
+  }
+
+  return groups.map(g => {
+    const center = new THREE.Vector3();
+    for (const t of g.tris) center.add(t.center);
+    center.divideScalar(g.tris.length);
+    return { center, normal: g.normal };
+  });
+}
+
+// ─── CANVAS TEXTURE FOR NUMBERS ────────────────────────────────
+function makeNumberTexture(num, textColor, bgColor, size = 256) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = bgColor;
+  ctx.beginPath();
+  ctx.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = textColor;
+  const fontSize = num >= 10 ? size * 0.42 : size * 0.52;
+  ctx.font = `bold ${fontSize}px 'Segoe UI', Arial, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(num.toString(), size / 2, size / 2 + size * 0.02);
+
+  // Underline 6 and 9 to distinguish them
+  if (num === 6 || num === 9) {
+    const tw = ctx.measureText(num.toString()).width;
+    ctx.fillRect(size / 2 - tw / 2, size / 2 + fontSize * 0.42, tw, size * 0.03);
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// ─── DICE GEOMETRY BUILDERS ────────────────────────────────────
+function buildDieGeometry(sides) {
+  const radius = 0.75;
+  switch (sides) {
+    case 4: return new THREE.TetrahedronGeometry(radius * 1.1);
+    case 6: return new THREE.BoxGeometry(radius * 1.15, radius * 1.15, radius * 1.15);
+    case 8: return new THREE.OctahedronGeometry(radius * 0.95);
+    case 10: return buildD10Geometry(radius * 0.9);
+    case 12: return new THREE.DodecahedronGeometry(radius * 0.95);
+    case 20: return new THREE.IcosahedronGeometry(radius * 0.9);
+    default: return new THREE.BoxGeometry(radius, radius, radius);
+  }
+}
+
+function buildD10Geometry(radius) {
+  const t = radius * 1.0;
+  const h = radius * 0.32;
+  const r = radius * 0.95;
+  const verts = [];
+
+  // top apex 0, bottom apex 1
+  verts.push(new THREE.Vector3(0, t, 0));
+  verts.push(new THREE.Vector3(0, -t, 0));
+
+  // upper ring 2-6, lower ring 7-11
+  for (let i = 0; i < 5; i++) {
+    const au = (i * 72) * Math.PI / 180;
+    verts.push(new THREE.Vector3(r * Math.cos(au), h, r * Math.sin(au)));
+  }
+  for (let i = 0; i < 5; i++) {
+    const al = (i * 72 + 36) * Math.PI / 180;
+    verts.push(new THREE.Vector3(r * Math.cos(al), -h, r * Math.sin(al)));
+  }
+
+  const positions = [];
+  const addTri = (a, b, c) => {
+    positions.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+  };
+
+  for (let i = 0; i < 5; i++) {
+    const u0 = verts[2 + i];
+    const u1 = verts[2 + (i + 1) % 5];
+    const l0 = verts[7 + i];
+
+    // Upper kite: top → u0 → l0 → u1
+    addTri(verts[0], u0, l0);
+    addTri(verts[0], l0, u1);
+
+    // Lower kite: bottom → l_next → u1 → l0
+    const l1 = verts[7 + (i + 1) % 5];
+    addTri(verts[1], l1, u1);
+    addTri(verts[1], u1, l0);
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function buildCannonShape(sides, geometry) {
+  if (sides === 6) {
+    const s = 0.75 * 1.15 / 2;
+    return new CANNON.Box(new CANNON.Vec3(s, s, s));
+  }
+  return geoToCannonShape(geometry);
+}
+
+// ─── CREATE A SINGLE DIE ───────────────────────────────────────
+function createDie(sides, position) {
+  const geometry = buildDieGeometry(sides);
+  const colors = DICE_COLORS[sides];
+
+  const material = new THREE.MeshStandardMaterial({
+    color: colors.body,
+    roughness: 0.35,
+    metalness: 0.08,
+    flatShading: sides !== 6,
+  });
+
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  scene.add(mesh);
+
+  // Add face labels
+  const faceGroups = computeFaceGroups(geometry);
+  const values = [];
+  const faceData = [];
+
+  // Assign values 1..N to faces
+  for (let i = 0; i < faceGroups.length; i++) {
+    const value = sides === 10 ? i : i + 1;
+    values.push(value);
+    faceData.push({ normal: faceGroups[i].normal, value });
+
+    // Create number label
+    const labelSize = sides <= 6 ? 0.42 : sides <= 10 ? 0.36 : sides <= 12 ? 0.32 : 0.28;
+    const texture = makeNumberTexture(value, colors.text, colors.body);
+    const labelMat = new THREE.MeshBasicMaterial({
+      map: texture,
+      transparent: true,
+      depthWrite: true,
+      side: THREE.DoubleSide,
+    });
+    const label = new THREE.Mesh(new THREE.PlaneGeometry(labelSize, labelSize), labelMat);
+
+    const fg = faceGroups[i];
+    const offset = sides === 4 ? 0.03 : 0.02;
+    label.position.copy(fg.center).addScaledVector(fg.normal, offset);
+
+    const target = fg.center.clone().add(fg.normal);
+    label.lookAt(target);
+
+    mesh.add(label);
+  }
+
+  // Physics body
+  const shape = buildCannonShape(sides, geometry);
+  const body = new CANNON.Body({
+    mass: sides === 4 ? 0.25 : 0.35,
+    material: diceMat,
+    shape,
+    linearDamping: 0.2,
+    angularDamping: 0.25,
+  });
+  body.position.set(position.x, position.y, position.z);
+
+  // Random initial orientation
+  body.quaternion.setFromEuler(
+    Math.random() * Math.PI * 2,
+    Math.random() * Math.PI * 2,
+    Math.random() * Math.PI * 2
+  );
+
+  world.addBody(body);
+
+  return { mesh, body, sides, faceData, settled: 0, result: null };
+}
+
+// ─── READ DIE RESULT ───────────────────────────────────────────
+function readDieResult(die) {
+  const { mesh, faceData, sides } = die;
+  let bestValue = 1;
+  let bestDot = -Infinity;
+
+  const up = new THREE.Vector3(0, 1, 0);
+
+  for (const fd of faceData) {
+    const worldNormal = fd.normal.clone().applyQuaternion(mesh.quaternion);
+    // For d4, read the BOTTOM face (lowest normal)
+    const dot = sides === 4 ? -worldNormal.dot(up) : worldNormal.dot(up);
+    if (dot > bestDot) {
+      bestDot = dot;
+      bestValue = fd.value;
+    }
+  }
+
+  return bestValue;
+}
+
+// ─── INPUT PARSING ─────────────────────────────────────────────
+function parseDiceNotation(text) {
+  const parts = text.toLowerCase().replace(/\s+/g, '').split('+');
+  const result = [];
+  let error = null;
+
+  for (const part of parts) {
+    const match = part.match(/^(\d+)?d(\d+)$/);
+    if (!match) {
+      error = `Invalid notation: "${part}"`;
+      return { dice: [], error };
+    }
+    const count = parseInt(match[1] || '1');
+    const sides = parseInt(match[2]);
+
+    if (!SUPPORTED.includes(sides)) {
+      error = `d${sides} not supported. Use d4, d6, d8, d10, d12, or d20.`;
+      return { dice: [], error };
+    }
+    if (count < 1 || count > MAX_DICE) {
+      error = `Count must be 1-${MAX_DICE}`;
+      return { dice: [], error };
+    }
+    result.push({ count, sides });
+  }
+
+  const total = result.reduce((s, d) => s + d.count, 0);
+  if (total > MAX_DICE) {
+    error = `Maximum ${MAX_DICE} dice total.`;
+    return { dice: [], error };
+  }
+
+  return { dice: result, error: null };
+}
+
+// ─── CLEAR & ROLL ──────────────────────────────────────────────
+function clearDice() {
+  for (const d of dice) {
+    scene.remove(d.mesh);
+    world.removeBody(d.body);
+    d.mesh.geometry.dispose();
+    if (Array.isArray(d.mesh.material)) d.mesh.material.forEach(m => m.dispose());
+    else d.mesh.material.dispose();
+    // Dispose label children
+    d.mesh.children.forEach(c => {
+      if (c.geometry) c.geometry.dispose();
+      if (c.material) {
+        if (c.material.map) c.material.map.dispose();
+        c.material.dispose();
+      }
+    });
+  }
+  dice = [];
+}
+
+function rollDice() {
+  const { dice: diceSpec, error } = parseDiceNotation(input.value);
+  if (error) {
+    resultDice.innerHTML = `<div id="error-text">${error}</div>`;
+    resultTotal.textContent = '';
+    return;
+  }
+  if (diceSpec.length === 0) return;
+
+  clearDice();
+  rolling = true;
+  settledCount = 0;
+  resultDice.innerHTML = '<div id="rolling-text">Rolling...</div>';
+  resultTotal.textContent = '';
+
+  // Flatten dice list
+  const allDice = [];
+  for (const spec of diceSpec) {
+    for (let i = 0; i < spec.count; i++) {
+      allDice.push(spec.sides);
+    }
+  }
+
+  // Grid layout for spawn positions
+  const cols = Math.ceil(Math.sqrt(allDice.length));
+  const spacing = 2.2;
+
+  for (let i = 0; i < allDice.length; i++) {
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const x = (col - (cols - 1) / 2) * spacing + (Math.random() - 0.5) * 0.6;
+    const z = (row - (cols - 1) / 2) * spacing + (Math.random() - 0.5) * 0.6;
+    const y = 6 + Math.random() * 3;
+
+    const die = createDie(allDice[i], new THREE.Vector3(x, y, z));
+
+    // Apply random velocity
+    die.body.velocity.set(
+      (Math.random() - 0.5) * 8,
+      -(Math.random() * 4 + 3),
+      (Math.random() - 0.5) * 8
+    );
+    die.body.angularVelocity.set(
+      (Math.random() - 0.5) * 25,
+      (Math.random() - 0.5) * 25,
+      (Math.random() - 0.5) * 25
+    );
+
+    dice.push(die);
+  }
+}
+
+// ─── RESULTS DISPLAY ───────────────────────────────────────────
+function showResults() {
+  resultDice.innerHTML = '';
+  let total = 0;
+
+  for (const d of dice) {
+    d.result = readDieResult(d);
+    total += d.result;
+
+    const el = document.createElement('span');
+    el.className = 'die-result';
+    el.style.background = DICE_COLORS[d.sides].body;
+    el.style.color = DICE_COLORS[d.sides].text;
+    el.style.border = d.sides === 6 ? '2px solid #b2bec3' : 'none';
+    el.style.animationDelay = `${dice.indexOf(d) * 0.06}s`;
+    el.textContent = d.result;
+    el.title = `d${d.sides}`;
+    resultDice.appendChild(el);
+  }
+
+  resultTotal.textContent = dice.length > 1 ? `Total: ${total}` : total;
+}
+
+// ─── ANIMATION LOOP ────────────────────────────────────────────
+const clock = new THREE.Clock();
+const fixedTimeStep = 1 / 60;
+let accumulator = 0;
+
+function animate() {
+  requestAnimationFrame(animate);
+
+  const delta = Math.min(clock.getDelta(), 0.1);
+  accumulator += delta;
+
+  while (accumulator >= fixedTimeStep) {
+    world.step(fixedTimeStep);
+    accumulator -= fixedTimeStep;
+  }
+
+  // Sync Three.js meshes with Cannon.js bodies
+  for (const d of dice) {
+    d.mesh.position.copy(d.body.position);
+    d.mesh.quaternion.copy(d.body.quaternion);
+  }
+
+  // Check if dice have settled
+  if (rolling) {
+    let allSettled = true;
+    for (const d of dice) {
+      const v = d.body.velocity.length();
+      const w = d.body.angularVelocity.length();
+      if (v < SETTLE_THRESHOLD && w < SETTLE_THRESHOLD && d.body.position.y < 3) {
+        d.settled++;
+      } else {
+        d.settled = 0;
+      }
+      if (d.settled < SETTLE_FRAMES) allSettled = false;
+    }
+
+    if (allSettled && dice.length > 0) {
+      rolling = false;
+      showResults();
+    }
+  }
+
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+animate();
+
+// ─── EVENT HANDLERS ────────────────────────────────────────────
+rollBtn.addEventListener('click', rollDice);
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') rollDice();
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// Initial roll
+rollDice();
+</script>
+</body>
+</html>
